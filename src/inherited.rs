@@ -55,6 +55,12 @@ pub enum InheritedFdError {
 /// This must be called very early in the program, before the ownership of any file descriptors
 /// (except stdin/out/err) is taken.
 pub unsafe fn init_inherited_fds() -> Result<(), std::io::Error> {
+    if INHERITED_FDS.get().is_some() {
+        return Err(std::io::Error::other(
+            "Inherited fds were already initialized",
+        ));
+    }
+
     let mut fds = HashMap::new();
 
     for raw_fd in crate::open_fds()? {
@@ -189,7 +195,8 @@ mod test {
 
     #[test]
     fn call_init_inherited_fds_multiple_times() {
-        let _ = Fixture::setup(2).unwrap();
+        let fixture = Fixture::setup(2).unwrap();
+        let f0 = fixture.fds[0];
 
         // SAFETY: assume files opened by Fixture are inherited ones
         unsafe {
@@ -199,6 +206,10 @@ mod test {
         // SAFETY: for testing
         let res = unsafe { init_inherited_fds() };
         assert!(res.is_err());
+
+        assert!(is_fd_opened(f0));
+        let f0_owned = take_fd_ownership(f0).unwrap();
+        assert_eq!(f0, f0_owned.as_raw_fd());
     }
 
     #[test]
