@@ -28,6 +28,7 @@ use std::{
 use thiserror::Error;
 
 static INHERITED_FDS: OnceLock<Mutex<HashMap<RawFd, Option<OwnedFd>>>> = OnceLock::new();
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Errors that can occur while taking an ownership of `RawFd`
 #[derive(Debug, PartialEq, Error)]
@@ -55,6 +56,7 @@ pub enum InheritedFdError {
 /// This must be called very early in the program, before the ownership of any file descriptors
 /// (except stdin/out/err) is taken.
 pub unsafe fn init_inherited_fds() -> Result<(), std::io::Error> {
+    let _guard = INIT_LOCK.lock().unwrap();
     if INHERITED_FDS.get().is_some() {
         return Err(std::io::Error::other(
             "Inherited fds were already initialized",
