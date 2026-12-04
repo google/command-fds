@@ -20,7 +20,6 @@ use nix::{
 };
 use std::{
     collections::HashMap,
-    fs::{canonicalize, read_dir},
     os::fd::{FromRawFd, OwnedFd, RawFd},
     sync::{Mutex, OnceLock},
 };
@@ -49,6 +48,9 @@ pub enum InheritedFdError {
 ///
 /// Sets the `FD_CLOEXEC` flag on all of these file descriptors.
 ///
+/// Supported on Linux and Android (via `/proc/self/fd`) and macOS (via `/dev/fd`);
+/// returns [`std::io::ErrorKind::Unsupported`] on other platforms.
+///
 /// # Safety
 ///
 /// This must be called very early in the program, before the ownership of any file descriptors
@@ -56,28 +58,14 @@ pub enum InheritedFdError {
 pub unsafe fn init_inherited_fds() -> Result<(), std::io::Error> {
     let mut fds = HashMap::new();
 
-    let fd_path = canonicalize("/proc/self/fd")?;
-
-    for entry in read_dir(&fd_path)? {
-        let entry = entry?;
-
-        // Files in /prod/self/fd are guaranteed to be numbers. So parsing is always successful.
-        let file_name = entry.file_name();
-        let raw_fd = file_name.to_str().unwrap().parse::<RawFd>().unwrap();
-
+    for raw_fd in crate::open_fds()? {
+        let raw_fd = raw_fd?;
         // We don't take ownership of the stdio FDs as the Rust runtime owns them.
         if [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].contains(&raw_fd) {
             continue;
         }
 
-        // Exceptional case: /proc/self/fd/* may be a dir fd created by read_dir just above. Since
-        // the file descriptor is owned by read_dir (and thus closed by it), we shouldn't take
-        // ownership to it.
-        if entry.path().read_link()? == fd_path {
-            continue;
-        }
-
-        // SAFETY: /proc/self/fd/* are file descriptors that are open. If `init_inherited_fds()` was
+        // SAFETY: `open_fds()` returns open file descriptors. If `init_inherited_fds()` was
         // called at the very beginning of the program execution (as requested by the safety
         // requirement of this function), this is the first time to claim the ownership of these
         // file descriptors.
