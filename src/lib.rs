@@ -75,6 +75,7 @@
 //! }
 //! ```
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub mod inherited;
 #[cfg(feature = "tokio")]
 pub mod tokio;
@@ -228,16 +229,87 @@ fn preserve_fds(fds: &[OwnedFd]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_fds() -> io::Result<impl Iterator<Item = io::Result<RawFd>>> {
+    use std::fs::{canonicalize, read_dir};
+
+    let fd_path = canonicalize("/proc/self/fd")?;
+    Ok(read_dir(&fd_path)?.filter_map(move |entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return Some(Err(e)),
+        };
+        // Exceptional case: /proc/self/fd/* may be a dir fd created by read_dir just above. Since
+        // the file descriptor is owned by read_dir (and thus closed by it), we shouldn't return it.
+        match entry.path().read_link() {
+            Ok(target) if target == fd_path => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        // Files in /proc/self/fd are guaranteed to be numbers.
+        let file_name = entry.file_name();
+        Some(
+            file_name
+                .to_str()
+                .and_then(|s| s.parse::<RawFd>().ok())
+                .ok_or_else(|| {
+                    io::Error::other(format!("unexpected entry {file_name:?} in /proc/self/fd"))
+                }),
+        )
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn open_fds() -> io::Result<impl Iterator<Item = io::Result<RawFd>>> {
+    use nix::{dir::Dir, fcntl::OFlag, sys::stat::Mode};
+
+    let dir = Dir::open(
+        "/dev/fd",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let dir_fd = dir.as_raw_fd();
+    Ok(dir.into_iter().filter_map(move |entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return Some(Err(io::Error::from(e))),
+        };
+        let file_name = entry.file_name();
+        let name = file_name.to_str().ok();
+        if matches!(name, Some("." | "..")) {
+            return None;
+        }
+        // Files in /dev/fd (other than `.` and `..`) are guaranteed to be numbers.
+        let Some(raw_fd) = name.and_then(|s| s.parse::<RawFd>().ok()) else {
+            return Some(Err(io::Error::other(format!(
+                "unexpected entry {file_name:?} in /dev/fd"
+            ))));
+        };
+        // Exceptional case: /dev/fd/* includes the dir fd opened by Dir::open just above. Since
+        // the file descriptor is owned by dir (and thus closed by it), we shouldn't return it.
+        (raw_fd != dir_fd).then_some(Ok(raw_fd))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nix::unistd::close;
     use std::collections::HashSet;
-    use std::fs::{File, read_dir};
+    use std::fs::File;
     use std::os::unix::io::AsRawFd;
     use std::process::Output;
     use std::str;
     use std::sync::Once;
+
+    const FD_DIR: &str = if cfg!(target_os = "macos") {
+        "/dev/fd"
+    } else {
+        "/proc/self/fd"
+    };
+
+    // BSD `ls` uses `fts(3)`, opening both `.` and `/dev/fd`; GNU `ls` opens only `/proc/self/fd`.
+    const LS_EXTRA_FDS: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
 
     static SETUP: Once = Once::new();
 
@@ -272,12 +344,12 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         assert!(command.fd_mappings(vec![]).is_ok());
 
         let output = command.output().unwrap();
-        expect_fds(&output, &[0, 1, 2, 3], 0);
+        expect_fds(&output, &[0, 1, 2]);
     }
 
     #[test]
@@ -285,12 +357,12 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         command.preserved_fds(vec![]);
 
         let output = command.output().unwrap();
-        expect_fds(&output, &[0, 1, 2, 3], 0);
+        expect_fds(&output, &[0, 1, 2]);
     }
 
     #[test]
@@ -298,7 +370,7 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         let file = File::open("testdata/file1.txt").unwrap();
         // Map the file an otherwise unused FD.
@@ -312,7 +384,7 @@ mod tests {
         );
 
         let output = command.output().unwrap();
-        expect_fds(&output, &[0, 1, 2, 3, 5], 0);
+        expect_fds(&output, &[0, 1, 2, 5]);
     }
 
     #[test]
@@ -321,7 +393,7 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         let file = File::open("testdata/file1.txt").unwrap();
         let file_fd: OwnedFd = file.into();
@@ -330,7 +402,7 @@ mod tests {
         command.preserved_fds(vec![file_fd]);
 
         let output = command.output().unwrap();
-        expect_fds(&output, &[0, 1, 2, 3, raw_file_fd], 0);
+        expect_fds(&output, &[0, 1, 2, raw_file_fd]);
     }
 
     #[test]
@@ -338,7 +410,7 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         let file1 = File::open("testdata/file1.txt").unwrap();
         let file2 = File::open("testdata/file2.txt").unwrap();
@@ -363,9 +435,7 @@ mod tests {
         );
 
         let output = command.output().unwrap();
-        // Expect one more Fd for the /proc/self/fd directory. We can't predict what number it will
-        // be assigned, because 3 might or might not be taken already by fd1 or fd2.
-        expect_fds(&output, &[0, 1, 2, fd1_raw, fd2_raw], 1);
+        expect_fds(&output, &[0, 1, 2, fd1_raw, fd2_raw]);
     }
 
     #[test]
@@ -373,7 +443,7 @@ mod tests {
         setup();
 
         let mut command = Command::new("ls");
-        command.arg("/proc/self/fd");
+        command.arg(FD_DIR);
 
         let file1 = File::open("testdata/file1.txt").unwrap();
         let file2 = File::open("testdata/file2.txt").unwrap();
@@ -390,9 +460,7 @@ mod tests {
         );
 
         let output = command.output().unwrap();
-        // Expect one more Fd for the /proc/self/fd directory. We can't predict what number it will
-        // be assigned, because 3 might or might not be taken already by fd1 or fd2.
-        expect_fds(&output, &[0, 1, 2, fd1_raw], 1);
+        expect_fds(&output, &[0, 1, 2, fd1_raw]);
 
         // Keep file2 open until the end, to ensure that it's not passed to the child.
         drop(file2);
@@ -429,18 +497,14 @@ mod tests {
             .collect()
     }
 
-    /// Check that the output of `ls /proc/self/fd` contains the expected set of FDs, plus exactly
-    /// `extra` extra FDs.
-    fn expect_fds(output: &Output, expected_fds: &[RawFd], extra: usize) {
+    /// Check that the output of `ls <FD_DIR>` contains the expected set of FDs, plus the
+    /// `LS_EXTRA_FDS` internal FDs opened by `ls`.
+    fn expect_fds(output: &Output, expected_fds: &[RawFd]) {
         assert!(output.status.success());
         let expected_fds: HashSet<String> = expected_fds.iter().map(RawFd::to_string).collect();
         let fds = parse_ls_output(&output.stdout);
-        if extra == 0 {
-            assert_eq!(fds, expected_fds);
-        } else {
-            assert!(expected_fds.is_subset(&fds));
-            assert_eq!(fds.len(), expected_fds.len() + extra);
-        }
+        assert!(expected_fds.is_subset(&fds));
+        assert_eq!(fds.len(), expected_fds.len() + LS_EXTRA_FDS);
     }
 
     fn setup() {
@@ -451,11 +515,9 @@ mod tests {
     ///
     /// This is necessary because GitHub Actions opens a bunch of others for some reason.
     fn close_excess_fds() {
-        let dir = read_dir("/proc/self/fd").unwrap();
-        for entry in dir {
-            let entry = entry.unwrap();
-            let fd: RawFd = entry.file_name().to_str().unwrap().parse().unwrap();
-            if fd > 3 {
+        let fds: Vec<RawFd> = open_fds().unwrap().map(Result::unwrap).collect();
+        for fd in fds {
+            if fd > 2 {
                 close(fd).unwrap();
             }
         }
