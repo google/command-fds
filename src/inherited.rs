@@ -22,7 +22,7 @@ use nix::{
 };
 use std::{
     collections::HashMap,
-    os::fd::{FromRawFd, OwnedFd, RawFd},
+    os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd},
     sync::{Mutex, OnceLock},
 };
 use thiserror::Error;
@@ -55,30 +55,51 @@ pub enum InheritedFdError {
 /// This must be called very early in the program, before the ownership of any file descriptors
 /// (except stdin/out/err) is taken.
 pub unsafe fn init_inherited_fds() -> Result<(), std::io::Error> {
-    let mut fds = HashMap::new();
-
+    // First collect raw file descriptors, so that if there is an error we don't take ownership of
+    // them or initialise INHERITED_FDS.
+    let mut raw_fds = Vec::new();
     for raw_fd in crate::open_fds()? {
         let raw_fd = raw_fd?;
         // We don't take ownership of the stdio FDs as the Rust runtime owns them.
         if [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].contains(&raw_fd) {
             continue;
         }
-
         // SAFETY: `open_fds()` returns open file descriptors. If `init_inherited_fds()` was
         // called at the very beginning of the program execution (as requested by the safety
-        // requirement of this function), this is the first time to claim the ownership of these
-        // file descriptors.
-        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        fcntl(&owned_fd, F_SETFD(FdFlag::FD_CLOEXEC))?;
-        fds.insert(raw_fd, Some(owned_fd));
+        // requirement of this function), nobody else owns these file descriptors yet so we can
+        // safely borrow them.
+        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+        fcntl(borrowed_fd, F_SETFD(FdFlag::FD_CLOEXEC))?;
+        raw_fds.push(raw_fd);
     }
 
-    INHERITED_FDS
-        .set(Mutex::new(fds))
-        .or(Err(std::io::Error::other(
+    // From this point no errors should be returned except for the case that INHERITED_FDS is
+    // already initialised.
+    let mut initialised = false;
+    INHERITED_FDS.get_or_init(|| {
+        initialised = true;
+        Mutex::new(
+            raw_fds
+                .into_iter()
+                .map(|raw_fd| {
+                    // SAFETY: `open_fds()` returns open file descriptors. If `init_inherited_fds()` was
+                    // called at the very beginning of the program execution (as requested by the safety
+                    // requirement of this function), this is the first time to claim the ownership of these
+                    // file descriptors.
+                    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+                    (raw_fd, Some(owned_fd))
+                })
+                .collect(),
+        )
+    });
+    if initialised {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
             "Inherited fds were already initialized",
-        )))
+        ))
+    }
 }
 
 /// Takes the ownership of the given `RawFd` and returns an `OwnedFd` for it.
@@ -189,7 +210,8 @@ mod test {
 
     #[test]
     fn call_init_inherited_fds_multiple_times() {
-        let _ = Fixture::setup(2).unwrap();
+        let fixture = Fixture::setup(2).unwrap();
+        let f0 = fixture.fds[0];
 
         // SAFETY: assume files opened by Fixture are inherited ones
         unsafe {
@@ -199,6 +221,10 @@ mod test {
         // SAFETY: for testing
         let res = unsafe { init_inherited_fds() };
         assert!(res.is_err());
+
+        assert!(is_fd_opened(f0));
+        let f0_owned = take_fd_ownership(f0).unwrap();
+        assert_eq!(f0, f0_owned.as_raw_fd());
     }
 
     #[test]
